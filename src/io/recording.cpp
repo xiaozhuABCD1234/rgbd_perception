@@ -17,8 +17,6 @@ namespace {
 
 constexpr std::array<char, 8> kMagic{{'R', 'G', 'B', 'D', 'R', 'E', 'C', '1'}};
 constexpr std::uint32_t kVersion = 1;
-constexpr std::uint32_t kMaxStringBytes = 4096;
-constexpr std::uint64_t kMaxPayloadBytes = 1ULL << 30;
 
 void WriteBytes(std::ostream& stream, const void* data, std::size_t size) {
   if (size == 0) {

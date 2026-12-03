@@ -27,10 +27,14 @@ namespace {
 void AddFileDescriptor(const google::protobuf::FileDescriptor* file,
                        std::set<std::string>* added,
                        google::protobuf::FileDescriptorSet* set) {
-  if (file == nullptr || added->count(file->name()) != 0) {
+  if (file == nullptr) {
     return;
   }
-  added->insert(file->name());
+  const std::string file_name(file->name().data(), file->name().size());
+  if (added->count(file_name) != 0) {
+    return;
+  }
+  added->insert(file_name);
   for (int index = 0; index < file->dependency_count(); ++index) {
     AddFileDescriptor(file->dependency(index), added, set);
   }

@@ -97,6 +97,13 @@ gemini305 *args: sdk download-models
     ./build/gemini305/rgbd_viewer \
         --model "{{model}}" --labels "{{labels}}" --device "{{device}}" {{args}}
 
+gemini305-mcap *args: sdk download-models
+    git submodule update --init --depth 1 -- third_party/mcap
+    cmake --preset gemini305-mcap
+    cmake --build --preset gemini305-mcap --parallel
+    ./build/gemini305-mcap/rgbd_viewer \
+        --model "{{model}}" --labels "{{labels}}" --device "{{device}}" {{args}}
+
 download-models:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -133,12 +140,25 @@ lichtblick-setup:
     tar -xzf data/lichtblick-web.tar.gz -C data/lichtblick-web
     rm data/lichtblick-web.tar.gz
 
-gemini305-lichtblick *args: sdk lichtblick-setup download-models
+gemini305-lichtblick *args: sdk lichtblick-setup
     git submodule update --init --depth 1 -- third_party/mcap
-    cmake --preset gemini305
-    cmake --build --preset gemini305 --parallel
-    ./build/gemini305/rgbd_lichtblick \
-        --model "{{model}}" --labels "{{labels}}" --device "{{device}}" {{args}}
+    cmake --preset gemini305-lichtblick
+    cmake --build --preset gemini305-lichtblick --parallel
+    ./build/gemini305-lichtblick/rgbd_lichtblick \
+        {{args}}
+
+gemini305-onnxruntime *args: sdk download-models
+    cmake --preset gemini305-onnxruntime
+    cmake --build --preset gemini305-onnxruntime --parallel
+    ./build/gemini305-onnxruntime/rgbd_viewer \
+        --model "{{model}}" --labels "{{labels}}" --device COREML {{args}}
+
+gemini305-lichtblick-onnxruntime *args: sdk lichtblick-setup download-models
+    git submodule update --init --depth 1 -- third_party/mcap
+    cmake --preset gemini305-lichtblick-onnxruntime
+    cmake --build --preset gemini305-lichtblick-onnxruntime --parallel
+    ./build/gemini305-lichtblick-onnxruntime/rgbd_lichtblick \
+        --model "{{model}}" --labels "{{labels}}" --device COREML {{args}}
 
 d435i uri="d435i://?width=640&height=480&fps=30" *args:
     #!/usr/bin/env bash

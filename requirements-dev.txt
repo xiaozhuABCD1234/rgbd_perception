@@ -1,2 +1,0 @@
-cpplint>=1.6.1
-clang-format>=18.0

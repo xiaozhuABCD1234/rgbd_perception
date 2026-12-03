@@ -14,8 +14,19 @@ option(RGBD_WARNINGS_AS_ERRORS "Treat project warnings as errors" OFF)
 option(RGBD_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(RGBD_WITH_ORBBEC "Build the Orbbec Gemini 305 camera backend" OFF)
 option(RGBD_WITH_REALSENSE "Build the Intel RealSense D435i camera backend" OFF)
-option(RGBD_WITH_MCAP "Build the MCAP writer and Lichtblick app" ON)
-option(RGBD_WITH_OPENVINO "Build the OpenVINO inference backend" ON)
+option(RGBD_WITH_MCAP "Build the MCAP writer" ON)
+option(RGBD_WITH_LICHTBLICK "Build the Lichtblick development/debug app" OFF)
+if(APPLE)
+  set(RGBD_OPENVINO_DEFAULT OFF)
+  set(RGBD_ONNXRUNTIME_DEFAULT OFF)
+else()
+  set(RGBD_OPENVINO_DEFAULT ON)
+  set(RGBD_ONNXRUNTIME_DEFAULT OFF)
+endif()
+option(RGBD_WITH_OPENVINO "Build the OpenVINO inference backend"
+  ${RGBD_OPENVINO_DEFAULT})
+option(RGBD_WITH_ONNXRUNTIME "Build the ONNX Runtime inference backend"
+  ${RGBD_ONNXRUNTIME_DEFAULT})
 
 find_package(spdlog REQUIRED)
 find_package(yaml-cpp REQUIRED)
@@ -101,6 +112,7 @@ target_include_directories(rgbd_recognition
 target_link_libraries(rgbd_recognition PUBLIC rgbd::core rgbd::inference)
 
 add_library(rgbd_io
+  src/io/frame_dataset_writer.cpp
   src/io/recording.cpp
   src/io/replay_camera.cpp)
 add_library(rgbd::io ALIAS rgbd_io)
@@ -133,6 +145,36 @@ if(RGBD_WITH_OPENVINO)
   endif()
 endif()
 
+set(RGBD_ONNXRUNTIME_ENABLED OFF)
+if(RGBD_WITH_ONNXRUNTIME)
+  find_path(ONNXRUNTIME_INCLUDE_DIR
+    NAMES onnxruntime_cxx_api.h
+    HINTS ENV ONNXRUNTIME_ROOT
+    PATH_SUFFIXES include include/onnxruntime/core/session onnxruntime)
+  find_library(ONNXRUNTIME_LIBRARY
+    NAMES onnxruntime
+    HINTS ENV ONNXRUNTIME_ROOT
+    PATH_SUFFIXES lib lib64)
+  if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY)
+    message(FATAL_ERROR
+      "ONNX Runtime was requested but not found. On macOS install it with: "
+      "brew install onnxruntime")
+  endif()
+  add_library(rgbd_onnxruntime src/inference/onnxruntime_engine.cpp)
+  add_library(rgbd::onnxruntime ALIAS rgbd_onnxruntime)
+  rgbd_configure_target(rgbd_onnxruntime onnxruntime)
+  target_include_directories(rgbd_onnxruntime
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
+      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE "${ONNXRUNTIME_INCLUDE_DIR}")
+  target_link_libraries(rgbd_onnxruntime
+    PUBLIC rgbd::inference
+    PRIVATE "${ONNXRUNTIME_LIBRARY}")
+  set(RGBD_ONNXRUNTIME_ENABLED ON)
+endif()
+
 set(RGBD_MCAP_ENABLED OFF)
 set(RGBD_APPS rgbd_viewer rgbd_replay)
 
@@ -140,16 +182,7 @@ if(RGBD_WITH_MCAP)
   if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mcap/cpp/mcap/include/mcap/writer.hpp")
     message(WARNING "third_party/mcap is not initialized; RGBD_WITH_MCAP is disabled")
   else()
-    find_package(Protobuf REQUIRED)
-    find_package(nlohmann_json REQUIRED)
-    find_package(libwebsockets CONFIG REQUIRED)
-    if(TARGET websockets_shared)
-      set(RGBD_WEBSOCKETS_TARGET websockets_shared)
-    elseif(TARGET websockets)
-      set(RGBD_WEBSOCKETS_TARGET websockets)
-    else()
-      message(FATAL_ERROR "libwebsockets target not found")
-    endif()
+    find_package(Protobuf CONFIG REQUIRED)
     set(RGBD_PROTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/proto")
     set(RGBD_PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/proto")
     set(RGBD_SCENE_PROTO_NAMES
@@ -191,28 +224,29 @@ if(RGBD_WITH_MCAP)
         "${RGBD_PROTO_GEN_DIR}/foxglove/${proto_name}.pb.h")
     endforeach()
     set(RGBD_PROTO_PATH_ARGS "--proto_path=${RGBD_PROTO_DIR}")
-    foreach(include_dir ${Protobuf_INCLUDE_DIRS})
+    get_target_property(RGBD_PROTOBUF_INCLUDE_DIRS
+      protobuf::libprotobuf INTERFACE_INCLUDE_DIRECTORIES)
+    foreach(include_dir ${RGBD_PROTOBUF_INCLUDE_DIRS})
       list(APPEND RGBD_PROTO_PATH_ARGS "--proto_path=${include_dir}")
     endforeach()
     add_custom_command(
       OUTPUT ${RGBD_PROTO_GENERATED}
       COMMAND ${CMAKE_COMMAND} -E make_directory "${RGBD_PROTO_GEN_DIR}"
-      COMMAND ${Protobuf_PROTOC_EXECUTABLE}
+      COMMAND $<TARGET_FILE:protobuf::protoc>
         ${RGBD_PROTO_PATH_ARGS}
         "--cpp_out=${RGBD_PROTO_GEN_DIR}"
         ${RGBD_PROTO_FILES}
       DEPENDS ${RGBD_PROTO_FILES}
       VERBATIM)
     add_library(rgbd_mcap_proto OBJECT ${RGBD_PROTO_GENERATED})
+    target_compile_features(rgbd_mcap_proto PRIVATE cxx_std_17)
     target_include_directories(rgbd_mcap_proto PRIVATE
       "${RGBD_PROTO_GEN_DIR}"
-      ${Protobuf_INCLUDE_DIRS})
+      ${RGBD_PROTOBUF_INCLUDE_DIRS})
     target_link_libraries(rgbd_mcap_proto PRIVATE protobuf::libprotobuf)
 
     add_library(rgbd_mcap
       src/io/foxglove_messages.cpp
-      src/io/local_web_server.cpp
-      src/io/lichtblick_server.cpp
       src/io/mcap_implementation.cpp
       src/io/mcap_image_writer.cpp
       $<TARGET_OBJECTS:rgbd_mcap_proto>)
@@ -232,13 +266,72 @@ if(RGBD_WITH_MCAP)
     target_link_libraries(rgbd_mcap
       PUBLIC
         rgbd::io
-        protobuf::libprotobuf
-      PRIVATE
-        nlohmann_json::nlohmann_json
-        ${RGBD_WEBSOCKETS_TARGET})
-    list(APPEND RGBD_APPS rgbd_lichtblick)
+        protobuf::libprotobuf)
     set(RGBD_MCAP_ENABLED ON)
   endif()
+endif()
+
+set(RGBD_LICHTBLICK_ENABLED OFF)
+if(RGBD_WITH_LICHTBLICK)
+  if(NOT RGBD_MCAP_ENABLED)
+    message(FATAL_ERROR
+      "RGBD_WITH_LICHTBLICK requires RGBD_WITH_MCAP and the MCAP submodule")
+  endif()
+
+  set(FOXGLOVE_SDK_VERSION "0.30.2")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(FOXGLOVE_SDK_PLATFORM "x86_64-unknown-linux-gnu")
+    set(FOXGLOVE_SDK_SHA256 "71bf8ded6907f2abb528b7844d9d441d82b93e0679c88724fc1144e6567be2d9")
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(FOXGLOVE_SDK_PLATFORM "aarch64-unknown-linux-gnu")
+    set(FOXGLOVE_SDK_SHA256 "9e388b0374ef2c3aa152bcfd1d7f4a8105283abd39cb5ea4ae74619bcfeb7fd7")
+  elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    set(FOXGLOVE_SDK_PLATFORM "aarch64-apple-darwin")
+    set(FOXGLOVE_SDK_SHA256 "")
+  elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(FOXGLOVE_SDK_PLATFORM "x86_64-apple-darwin")
+    set(FOXGLOVE_SDK_SHA256 "")
+  else()
+    message(FATAL_ERROR
+      "Foxglove SDK has no configured release for ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+
+  include(FetchContent)
+  set(FOXGLOVE_SDK_URL
+    "https://github.com/foxglove/foxglove-sdk/releases/download/sdk%2Fv${FOXGLOVE_SDK_VERSION}/foxglove-v${FOXGLOVE_SDK_VERSION}-cpp-${FOXGLOVE_SDK_PLATFORM}.zip")
+  if(FOXGLOVE_SDK_SHA256)
+    FetchContent_Declare(foxglove_sdk
+      URL "${FOXGLOVE_SDK_URL}"
+      URL_HASH "SHA256=${FOXGLOVE_SDK_SHA256}")
+  else()
+    FetchContent_Declare(foxglove_sdk
+      URL "${FOXGLOVE_SDK_URL}")
+  endif()
+  FetchContent_MakeAvailable(foxglove_sdk)
+  find_package(foxglove-sdk CONFIG REQUIRED HINTS "${foxglove_sdk_SOURCE_DIR}")
+  foxglove_sdk_add_cpp_library(foxglove_cpp TYPE STATIC)
+
+  add_library(rgbd_lichtblick_io
+    src/io/local_web_server.cpp
+    src/io/lichtblick_server.cpp)
+  add_library(rgbd::lichtblick_io ALIAS rgbd_lichtblick_io)
+  rgbd_configure_target(rgbd_lichtblick_io lichtblick_io)
+  target_include_directories(rgbd_lichtblick_io
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
+      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+      "${RGBD_PROTO_GEN_DIR}")
+  target_link_libraries(rgbd_lichtblick_io
+    PUBLIC rgbd::mcap
+    PRIVATE foxglove_cpp)
+  if(APPLE)
+    target_link_libraries(rgbd_lichtblick_io PRIVATE "-framework IOKit")
+  endif()
+
+  list(APPEND RGBD_APPS rgbd_lichtblick)
+  set(RGBD_LICHTBLICK_ENABLED ON)
 endif()
 
 add_library(rgbd_cameras
@@ -266,6 +359,10 @@ endif()
 
 if(RGBD_OPENVINO_ENABLED)
   list(APPEND RGBD_EXPORT_TARGETS rgbd_openvino)
+endif()
+
+if(RGBD_ONNXRUNTIME_ENABLED)
+  list(APPEND RGBD_EXPORT_TARGETS rgbd_onnxruntime)
 endif()
 
 if(RGBD_WITH_ORBBEC)
@@ -328,9 +425,17 @@ configure_file(
 
 add_executable(rgbd_viewer apps/rgbd_viewer.cpp)
 target_link_libraries(rgbd_viewer PRIVATE rgbd::cameras rgbd::recognition)
+if(RGBD_MCAP_ENABLED)
+  target_link_libraries(rgbd_viewer PRIVATE rgbd::mcap)
+  target_compile_definitions(rgbd_viewer PRIVATE RGBD_WITH_MCAP=1)
+endif()
 if(RGBD_OPENVINO_ENABLED)
   target_link_libraries(rgbd_viewer PRIVATE rgbd::openvino)
   target_compile_definitions(rgbd_viewer PRIVATE RGBD_WITH_OPENVINO=1)
+endif()
+if(RGBD_ONNXRUNTIME_ENABLED)
+  target_link_libraries(rgbd_viewer PRIVATE rgbd::onnxruntime)
+  target_compile_definitions(rgbd_viewer PRIVATE RGBD_WITH_ONNXRUNTIME=1)
 endif()
 rgbd_set_project_warnings(rgbd_viewer)
 rgbd_enable_sanitizers(rgbd_viewer)
@@ -340,13 +445,17 @@ target_link_libraries(rgbd_replay PRIVATE rgbd::cameras rgbd::recognition)
 rgbd_set_project_warnings(rgbd_replay)
 rgbd_enable_sanitizers(rgbd_replay)
 
-if(RGBD_MCAP_ENABLED)
+if(RGBD_LICHTBLICK_ENABLED)
   add_executable(rgbd_lichtblick apps/rgbd_lichtblick.cpp)
   target_link_libraries(rgbd_lichtblick
-    PRIVATE rgbd::cameras rgbd::recognition rgbd::mcap)
+    PRIVATE rgbd::cameras rgbd::recognition rgbd::mcap rgbd::lichtblick_io)
   if(RGBD_OPENVINO_ENABLED)
     target_link_libraries(rgbd_lichtblick PRIVATE rgbd::openvino)
     target_compile_definitions(rgbd_lichtblick PRIVATE RGBD_WITH_OPENVINO=1)
+  endif()
+  if(RGBD_ONNXRUNTIME_ENABLED)
+    target_link_libraries(rgbd_lichtblick PRIVATE rgbd::onnxruntime)
+    target_compile_definitions(rgbd_lichtblick PRIVATE RGBD_WITH_ONNXRUNTIME=1)
   endif()
   rgbd_set_project_warnings(rgbd_lichtblick)
   rgbd_enable_sanitizers(rgbd_lichtblick)

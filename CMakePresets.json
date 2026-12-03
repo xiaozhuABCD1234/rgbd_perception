@@ -48,6 +48,46 @@
       }
     },
     {
+      "name": "gemini305-lichtblick",
+      "displayName": "Gemini 305 with Lichtblick debugging",
+      "inherits": "gemini305",
+      "binaryDir": "${sourceDir}/build/gemini305-lichtblick",
+      "cacheVariables": {
+        "RGBD_WITH_LICHTBLICK": "ON",
+        "RGBD_WITH_OPENVINO": "OFF",
+        "RGBD_WITH_ONNXRUNTIME": "OFF"
+      }
+    },
+    {
+      "name": "gemini305-mcap",
+      "displayName": "Headless Gemini 305 with MCAP recording",
+      "inherits": "gemini305",
+      "binaryDir": "${sourceDir}/build/gemini305-mcap",
+      "cacheVariables": {
+        "RGBD_WITH_MCAP": "ON",
+        "RGBD_WITH_LICHTBLICK": "OFF"
+      }
+    },
+    {
+      "name": "gemini305-onnxruntime",
+      "displayName": "Gemini 305 with ONNX Runtime and Core ML",
+      "inherits": "gemini305",
+      "binaryDir": "${sourceDir}/build/gemini305-onnxruntime",
+      "cacheVariables": {
+        "RGBD_WITH_OPENVINO": "OFF",
+        "RGBD_WITH_ONNXRUNTIME": "ON"
+      }
+    },
+    {
+      "name": "gemini305-lichtblick-onnxruntime",
+      "displayName": "Gemini 305 with Lichtblick and Core ML inference",
+      "inherits": "gemini305-lichtblick",
+      "binaryDir": "${sourceDir}/build/gemini305-lichtblick-onnxruntime",
+      "cacheVariables": {
+        "RGBD_WITH_ONNXRUNTIME": "ON"
+      }
+    },
+    {
       "name": "d435i",
       "displayName": "D435i",
       "inherits": "dev",
@@ -73,6 +113,22 @@
     {
       "name": "gemini305",
       "configurePreset": "gemini305"
+    },
+    {
+      "name": "gemini305-lichtblick",
+      "configurePreset": "gemini305-lichtblick"
+    },
+    {
+      "name": "gemini305-mcap",
+      "configurePreset": "gemini305-mcap"
+    },
+    {
+      "name": "gemini305-onnxruntime",
+      "configurePreset": "gemini305-onnxruntime"
+    },
+    {
+      "name": "gemini305-lichtblick-onnxruntime",
+      "configurePreset": "gemini305-lichtblick-onnxruntime"
     },
     {
       "name": "d435i",

@@ -21,6 +21,10 @@
 #include "rgbd/inference/openvino_engine.hpp"
 #include "rgbd/recognition/yolo26_recognizer.hpp"
 #endif
+#ifdef RGBD_WITH_ONNXRUNTIME
+#include "rgbd/inference/onnxruntime_engine.hpp"
+#include "rgbd/recognition/yolo26_recognizer.hpp"
+#endif
 
 namespace rgbd {
 namespace app {
@@ -120,9 +124,28 @@ inline std::unique_ptr<IVisionRecognizer> CreateRecognizer(
     return std::make_unique<CenterBoxRecognizer>(
         CenterBoxRecognizerConfig{options.fallback_label, 0.5F, 1.0F});
   }
-#ifdef RGBD_WITH_OPENVINO
-  auto engine =
-      std::make_shared<OpenVinoEngine>(OpenVinoConfig{options.device});
+#if defined(RGBD_WITH_OPENVINO) || defined(RGBD_WITH_ONNXRUNTIME)
+  std::shared_ptr<IInferenceEngine> engine;
+#if defined(RGBD_WITH_ONNXRUNTIME)
+  bool use_coreml = options.device == "COREML";
+#if defined(__APPLE__)
+  use_coreml =
+      use_coreml || options.device == "GPU" || options.device == "AUTO";
+#endif
+  if (use_coreml) {
+    engine = std::make_shared<OnnxRuntimeEngine>(OnnxRuntimeConfig{"COREML"});
+  } else
+#endif
+#if defined(RGBD_WITH_OPENVINO)
+  {
+    engine = std::make_shared<OpenVinoEngine>(OpenVinoConfig{options.device});
+  }
+#elif defined(RGBD_WITH_ONNXRUNTIME)
+  {
+    engine =
+        std::make_shared<OnnxRuntimeEngine>(OnnxRuntimeConfig{options.device});
+  }
+#endif
   engine->Load(options.model_path);
   Yolo26Config config;
   config.labels = LoadLabels(options.labels_path);
@@ -137,7 +160,8 @@ inline std::unique_ptr<IVisionRecognizer> CreateRecognizer(
   return std::make_unique<FilteringRecognizer>(std::move(recognizer),
                                                options.filter);
 #else
-  throw std::runtime_error("OpenVINO support is not built");
+  throw std::runtime_error(
+      "model inference requires an enabled OpenVINO or ONNX Runtime backend");
 #endif
 }
 

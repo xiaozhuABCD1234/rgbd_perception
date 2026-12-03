@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -263,24 +264,52 @@ class LocalWebServer::Impl {
     if (!std::filesystem::exists(index)) {
       throw std::runtime_error("Lichtblick web assets not found: " + index);
     }
-    listen_socket = socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_socket < 0) {
-      throw std::runtime_error("failed to create HTTP socket");
+    const int first_port = config.port;
+    const int last_port = std::min(65535, first_port + 64);
+    for (int candidate_port = first_port; candidate_port <= last_port;
+         ++candidate_port) {
+      const int candidate_socket = socket(AF_INET, SOCK_STREAM, 0);
+      if (candidate_socket < 0) {
+        throw std::runtime_error("failed to create HTTP socket");
+      }
+      const int enabled = 1;
+      setsockopt(candidate_socket, SOL_SOCKET, SO_REUSEADDR, &enabled,
+                 sizeof(enabled));
+      sockaddr_in address{};
+      address.sin_family = AF_INET;
+      address.sin_port = htons(static_cast<std::uint16_t>(candidate_port));
+      if (inet_pton(AF_INET, config.host.c_str(), &address.sin_addr) != 1) {
+        close(candidate_socket);
+        throw std::runtime_error("invalid HTTP bind address: " + config.host);
+      }
+      if (bind(candidate_socket, reinterpret_cast<sockaddr*>(&address),
+               sizeof(address)) == 0) {
+        if (listen(candidate_socket, 16) != 0) {
+          const int listen_error = errno;
+          close(candidate_socket);
+          if (listen_error != EADDRINUSE) {
+            throw std::runtime_error("failed to listen on HTTP port " +
+                                     std::to_string(candidate_port) + ": " +
+                                     std::strerror(listen_error));
+          }
+          continue;
+        }
+        listen_socket = candidate_socket;
+        config.port = candidate_port;
+        break;
+      }
+      const int bind_error = errno;
+      close(candidate_socket);
+      if (bind_error != EADDRINUSE) {
+        throw std::runtime_error("failed to bind HTTP port " +
+                                 std::to_string(candidate_port) + ": " +
+                                 std::strerror(bind_error));
+      }
     }
-    const int enabled = 1;
-    setsockopt(listen_socket, SOL_SOCKET, SO_REUSEADDR, &enabled,
-               sizeof(enabled));
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<std::uint16_t>(config.port));
-    inet_pton(AF_INET, config.host.c_str(), &address.sin_addr);
-    if (bind(listen_socket, reinterpret_cast<sockaddr*>(&address),
-             sizeof(address)) != 0 ||
-        listen(listen_socket, 16) != 0) {
-      close(listen_socket);
-      listen_socket = -1;
-      throw std::runtime_error("failed to bind HTTP port " +
-                               std::to_string(config.port));
+    if (listen_socket < 0) {
+      throw std::runtime_error("no available HTTP port in range " +
+                               std::to_string(first_port) + "-" +
+                               std::to_string(last_port));
     }
     running = true;
     thread = std::thread([this]() { Loop(); });

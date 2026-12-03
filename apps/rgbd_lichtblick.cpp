@@ -1,10 +1,14 @@
 #include <chrono>
+#include <cerrno>
 #include <csignal>
 #include <cstddef>
 #include <exception>
+#include <fcntl.h>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <termios.h>
+#include <unistd.h>
 #include <vector>
 
 #include "app_support.hpp"
@@ -14,6 +18,7 @@
 #include "rgbd/core/logging.hpp"
 #include "rgbd/core/object_geometry.hpp"
 #include "rgbd/core/perception_pipeline.hpp"
+#include "rgbd/io/frame_dataset_writer.hpp"
 #include "rgbd/io/lichtblick_server.hpp"
 #include "rgbd/io/local_web_server.hpp"
 #include "rgbd/io/mcap_image_writer.hpp"
@@ -25,10 +30,82 @@ volatile std::sig_atomic_t g_stop = 0;
 
 void HandleSignal(int) { g_stop = 1; }
 
+class TerminalSpaceReader {
+ public:
+  TerminalSpaceReader() {
+    if (!isatty(STDIN_FILENO)) {
+      throw std::runtime_error(
+          "manual dataset capture requires an interactive terminal");
+    }
+    if (tcgetattr(STDIN_FILENO, &original_terminal_) != 0) {
+      throw std::runtime_error("failed to read terminal settings");
+    }
+    original_flags_ = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (original_flags_ < 0) {
+      throw std::runtime_error("failed to read terminal input flags");
+    }
+
+    termios capture_terminal = original_terminal_;
+    capture_terminal.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
+    capture_terminal.c_cc[VMIN] = 0;
+    capture_terminal.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &capture_terminal) != 0) {
+      throw std::runtime_error("failed to enable single-key terminal input");
+    }
+    if (fcntl(STDIN_FILENO, F_SETFL, original_flags_ | O_NONBLOCK) < 0) {
+      (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &original_terminal_);
+      throw std::runtime_error("failed to enable non-blocking terminal input");
+    }
+    active_ = true;
+  }
+
+  ~TerminalSpaceReader() { Restore(); }
+
+  TerminalSpaceReader(const TerminalSpaceReader&) = delete;
+  TerminalSpaceReader& operator=(const TerminalSpaceReader&) = delete;
+
+  [[nodiscard]] bool SpacePressed() const {
+    bool pressed = false;
+    char key = '\0';
+    while (true) {
+      const ssize_t count = read(STDIN_FILENO, &key, 1);
+      if (count == 1) {
+        pressed = pressed || key == ' ';
+        continue;
+      }
+      if (count < 0 && errno == EINTR) {
+        continue;
+      }
+      if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        throw std::runtime_error("failed to read terminal key");
+      }
+      break;
+    }
+    return pressed;
+  }
+
+ private:
+  void Restore() noexcept {
+    if (!active_) {
+      return;
+    }
+    (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &original_terminal_);
+    (void)fcntl(STDIN_FILENO, F_SETFL, original_flags_);
+    active_ = false;
+  }
+
+  termios original_terminal_{};
+  int original_flags_ = -1;
+  bool active_ = false;
+};
+
 struct Options {
   rgbd::CameraConfig camera;
   std::string camera_uri;
   std::string output;
+  std::string sensor_mcap_path;
+  std::string perception_mcap_path;
+  std::string capture_directory;
   std::string model_path;
   std::string labels_path;
   std::string device = "CPU";
@@ -74,6 +151,21 @@ Options ParseOptions(int argc, char** argv, Options options) {
         throw std::invalid_argument("--output requires a path");
       }
       options.output = argv[index];
+    } else if (argument == "--record-sensors") {
+      if (++index >= argc) {
+        throw std::invalid_argument("--record-sensors requires a path");
+      }
+      options.sensor_mcap_path = argv[index];
+    } else if (argument == "--record-perception") {
+      if (++index >= argc) {
+        throw std::invalid_argument("--record-perception requires a path");
+      }
+      options.perception_mcap_path = argv[index];
+    } else if (argument == "--capture-dir") {
+      if (++index >= argc) {
+        throw std::invalid_argument("--capture-dir requires a directory");
+      }
+      options.capture_directory = argv[index];
     } else if (argument == "--model") {
       if (++index >= argc) {
         throw std::invalid_argument("--model requires a path");
@@ -158,8 +250,67 @@ Options ParseOptions(int argc, char** argv, Options options) {
       throw std::invalid_argument("unknown argument: " + argument);
     }
   }
+  if (!options.output.empty() && (!options.sensor_mcap_path.empty() ||
+                                  !options.perception_mcap_path.empty())) {
+    throw std::invalid_argument(
+        "--output cannot be combined with split MCAP recording options");
+  }
+  if (!options.sensor_mcap_path.empty() &&
+      options.sensor_mcap_path == options.perception_mcap_path) {
+    throw std::invalid_argument(
+        "sensor and perception MCAP files must have different paths");
+  }
+  if (!options.capture_directory.empty() &&
+      (!options.output.empty() || !options.sensor_mcap_path.empty() ||
+       !options.perception_mcap_path.empty())) {
+    throw std::invalid_argument(
+        "manual dataset capture cannot be combined with automatic MCAP "
+        "recording");
+  }
   return options;
 }
+
+struct InferenceState {
+  explicit InferenceState(const Options& options)
+      : recognizer(CreateRecognizer(options)),
+        depth_estimator(rgbd::DepthFusionConfig{
+            0.75F, 5, options.camera.depth_control.min_depth_m,
+            options.camera.depth_control.max_depth_m, 3.0F}),
+        geometry_estimator(CreateGeometryEstimator(options)),
+        pipeline(*recognizer, depth_estimator, geometry_estimator.get()) {}
+
+  static std::unique_ptr<rgbd::IVisionRecognizer> CreateRecognizer(
+      const Options& options) {
+    rgbd::app::RecognizerOptions recognizer_options;
+    recognizer_options.model_path = options.model_path;
+    recognizer_options.labels_path = options.labels_path;
+    recognizer_options.device = options.device;
+    recognizer_options.input_size = options.input_size;
+    recognizer_options.confidence = options.confidence;
+    recognizer_options.iou = options.iou;
+    recognizer_options.enable_filter = options.filter;
+    return rgbd::app::CreateRecognizer(recognizer_options);
+  }
+
+  static std::unique_ptr<rgbd::DepthPointCloudGeometryEstimator>
+  CreateGeometryEstimator(const Options& options) {
+    rgbd::ObjectGeometryConfig geometry_config;
+    geometry_config.pixel_stride =
+        static_cast<std::size_t>(options.cluster_stride);
+    geometry_config.voxel_size_m = options.cluster_voxel_m;
+    geometry_config.min_cluster_points =
+        static_cast<std::size_t>(options.min_cluster_points);
+    geometry_config.min_depth_m = options.camera.depth_control.min_depth_m;
+    geometry_config.max_depth_m = options.camera.depth_control.max_depth_m;
+    return std::make_unique<rgbd::DepthPointCloudGeometryEstimator>(
+        geometry_config);
+  }
+
+  std::unique_ptr<rgbd::IVisionRecognizer> recognizer;
+  rgbd::RobustDepthFusionEstimator depth_estimator;
+  std::unique_ptr<rgbd::DepthPointCloudGeometryEstimator> geometry_estimator;
+  rgbd::PerceptionPipeline pipeline;
+};
 
 }  // namespace
 
@@ -175,47 +326,51 @@ int main(int argc, char** argv) {
     auto camera = options.camera_uri.empty()
                       ? rgbd::CreateCamera(options.camera)
                       : rgbd::CreateCameraFromUri(options.camera_uri);
-    rgbd::app::RecognizerOptions recognizer_options;
-    recognizer_options.model_path = options.model_path;
-    recognizer_options.labels_path = options.labels_path;
-    recognizer_options.device = options.device;
-    recognizer_options.input_size = options.input_size;
-    recognizer_options.confidence = options.confidence;
-    recognizer_options.iou = options.iou;
-    recognizer_options.enable_filter = options.filter;
-    const std::unique_ptr<rgbd::IVisionRecognizer> recognizer =
-        rgbd::app::CreateRecognizer(recognizer_options);
-    rgbd::RobustDepthFusionEstimator depth_estimator(rgbd::DepthFusionConfig{
-        0.75F, 5, options.camera.depth_control.min_depth_m,
-        options.camera.depth_control.max_depth_m, 3.0F});
-    rgbd::ObjectGeometryConfig geometry_config;
-    geometry_config.pixel_stride =
-        static_cast<std::size_t>(options.cluster_stride);
-    geometry_config.voxel_size_m = options.cluster_voxel_m;
-    geometry_config.min_cluster_points =
-        static_cast<std::size_t>(options.min_cluster_points);
-    geometry_config.min_depth_m = options.camera.depth_control.min_depth_m;
-    geometry_config.max_depth_m = options.camera.depth_control.max_depth_m;
-    rgbd::DepthPointCloudGeometryEstimator geometry_estimator(geometry_config);
-    rgbd::PerceptionPipeline pipeline(*recognizer, depth_estimator,
-                                      &geometry_estimator);
+    std::unique_ptr<InferenceState> inference_state;
+    if (options.capture_directory.empty() && !options.model_path.empty()) {
+      inference_state = std::make_unique<InferenceState>(options);
+    }
     rgbd::LichtblickServerConfig server_config;
     server_config.port = options.port;
     server_config.min_depth_m = options.camera.depth_control.min_depth_m;
     server_config.max_depth_m = options.camera.depth_control.max_depth_m;
     rgbd::LichtblickServer server(server_config);
+    server.Start();
     rgbd::LocalWebServerConfig web_config;
     web_config.web_root = options.web_root;
     web_config.port = options.http_port;
     web_config.websocket_url = server.Url();
     rgbd::LocalWebServer web_server(web_config);
-    std::unique_ptr<rgbd::McapImageWriter> writer;
+    std::unique_ptr<rgbd::FrameDatasetWriter> dataset_writer;
+    std::unique_ptr<TerminalSpaceReader> key_reader;
+    if (!options.capture_directory.empty()) {
+      rgbd::FrameDatasetWriterConfig dataset_config;
+      dataset_config.directory = options.capture_directory;
+      dataset_writer =
+          std::make_unique<rgbd::FrameDatasetWriter>(dataset_config);
+      key_reader = std::make_unique<TerminalSpaceReader>();
+    }
+    std::vector<std::unique_ptr<rgbd::McapWriter>> writers;
     if (!options.output.empty()) {
       rgbd::McapImageWriterConfig writer_config;
       writer_config.path = options.output;
       writer_config.min_depth_m = options.camera.depth_control.min_depth_m;
       writer_config.max_depth_m = options.camera.depth_control.max_depth_m;
-      writer = std::make_unique<rgbd::McapImageWriter>(writer_config);
+      writers.push_back(std::make_unique<rgbd::McapWriter>(writer_config));
+    }
+    if (!options.sensor_mcap_path.empty()) {
+      rgbd::McapImageWriterConfig writer_config;
+      writer_config.path = options.sensor_mcap_path;
+      writer_config.min_depth_m = options.camera.depth_control.min_depth_m;
+      writer_config.max_depth_m = options.camera.depth_control.max_depth_m;
+      writer_config.record_perception_data = false;
+      writers.push_back(std::make_unique<rgbd::McapWriter>(writer_config));
+    }
+    if (!options.perception_mcap_path.empty()) {
+      rgbd::McapImageWriterConfig writer_config;
+      writer_config.path = options.perception_mcap_path;
+      writer_config.record_sensor_data = false;
+      writers.push_back(std::make_unique<rgbd::McapWriter>(writer_config));
     }
 
     std::signal(SIGINT, HandleSignal);
@@ -226,12 +381,18 @@ int main(int argc, char** argv) {
       rgbd::LogInfo("model=" + options.model_path +
                     " device=" + options.device);
     }
-    rgbd::LogInfo("WebSocket: " + server.Url());
-    if (writer != nullptr) {
-      rgbd::LogInfo("recording: " + options.output);
+    rgbd::LogInfo(inference_state == nullptr
+                      ? "inference: disabled"
+                      : "inference: enabled (results are preview only)");
+    if (dataset_writer != nullptr) {
+      rgbd::LogInfo("manual capture directory: " + dataset_writer->Directory() +
+                    " (press Space to save the current RGB-D frame)");
     }
-    server.Start();
+    for (const auto& writer : writers) {
+      rgbd::LogInfo("recording: " + writer->Path());
+    }
     web_server.Start();
+    rgbd::LogInfo("WebSocket: " + server.Url());
     rgbd::LogInfo("Browser: " + web_server.BrowserUrl());
     camera->Open();
     camera->Start();
@@ -251,11 +412,17 @@ int main(int argc, char** argv) {
         }
         throw std::runtime_error("failed to read camera frame");
       }
-      const std::vector<rgbd::ObjectObservation> observations =
-          pipeline.Process(frame);
+      std::vector<rgbd::ObjectObservation> observations;
+      if (inference_state != nullptr) {
+        observations = inference_state->pipeline.Process(frame);
+      }
       server.Publish(frame, observations);
-      if (writer != nullptr) {
-        writer->Write(frame);
+      if (key_reader != nullptr && key_reader->SpacePressed()) {
+        dataset_writer->Write(frame);
+        rgbd::LogInfo("captured " + dataset_writer->LastSamplePath());
+      }
+      for (const auto& writer : writers) {
+        writer->Write(frame, observations);
       }
       ++received;
     }
@@ -264,9 +431,9 @@ int main(int argc, char** argv) {
     camera->Close();
     web_server.Stop();
     server.Stop();
-    if (writer != nullptr) {
+    for (const auto& writer : writers) {
       writer->Close();
-      rgbd::LogInfo("saved " + options.output + " (" +
+      rgbd::LogInfo("saved " + writer->Path() + " (" +
                     std::to_string(writer->FrameCount()) + " frames)");
     }
     rgbd::ShutdownLogging();

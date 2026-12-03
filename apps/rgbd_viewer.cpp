@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "app_support.hpp"
 #include "rgbd/cameras/factory.hpp"
@@ -17,6 +18,9 @@
 #include "rgbd/core/perception_pipeline.hpp"
 #include "rgbd/io/recording.hpp"
 #include "rgbd/version.hpp"
+#ifdef RGBD_WITH_MCAP
+#include "rgbd/io/mcap_image_writer.hpp"
+#endif
 
 namespace {
 
@@ -27,6 +31,9 @@ struct Options {
   rgbd::CameraConfig camera;
   std::string camera_uri;
   std::string recording_path;
+  std::string mcap_path;
+  std::string sensor_mcap_path;
+  std::string perception_mcap_path;
   std::string model_path;
   std::string labels_path;
   std::string device = "CPU";
@@ -129,6 +136,21 @@ Options ParseOptions(int argc, char** argv, Options options) {
         throw std::invalid_argument("--record requires a path");
       }
       options.recording_path = argv[index];
+    } else if (argument == "--record-mcap") {
+      if (++index >= argc) {
+        throw std::invalid_argument("--record-mcap requires a path");
+      }
+      options.mcap_path = argv[index];
+    } else if (argument == "--record-sensors") {
+      if (++index >= argc) {
+        throw std::invalid_argument("--record-sensors requires a path");
+      }
+      options.sensor_mcap_path = argv[index];
+    } else if (argument == "--record-perception") {
+      if (++index >= argc) {
+        throw std::invalid_argument("--record-perception requires a path");
+      }
+      options.perception_mcap_path = argv[index];
     } else if (argument.rfind("--", 0) == 0) {
       throw std::invalid_argument("unknown argument: " + argument);
     } else {
@@ -138,6 +160,17 @@ Options ParseOptions(int argc, char** argv, Options options) {
       options.camera_uri = argument;
       camera_set = true;
     }
+  }
+  if (!options.mcap_path.empty() &&
+      (!options.sensor_mcap_path.empty() ||
+       !options.perception_mcap_path.empty())) {
+    throw std::invalid_argument(
+        "--record-mcap cannot be combined with split MCAP recording options");
+  }
+  if (!options.sensor_mcap_path.empty() &&
+      options.sensor_mcap_path == options.perception_mcap_path) {
+    throw std::invalid_argument(
+        "sensor and perception MCAP files must have different paths");
   }
   return options;
 }
@@ -207,6 +240,36 @@ int main(int argc, char** argv) {
       recorder =
           std::make_unique<rgbd::RecordingWriter>(options.recording_path);
     }
+#ifdef RGBD_WITH_MCAP
+    std::vector<std::unique_ptr<rgbd::McapWriter>> mcap_writers;
+    if (!options.mcap_path.empty()) {
+      rgbd::McapImageWriterConfig writer_config;
+      writer_config.path = options.mcap_path;
+      writer_config.min_depth_m = options.camera.depth_control.min_depth_m;
+      writer_config.max_depth_m = options.camera.depth_control.max_depth_m;
+      mcap_writers.push_back(std::make_unique<rgbd::McapWriter>(writer_config));
+    }
+    if (!options.sensor_mcap_path.empty()) {
+      rgbd::McapImageWriterConfig writer_config;
+      writer_config.path = options.sensor_mcap_path;
+      writer_config.min_depth_m = options.camera.depth_control.min_depth_m;
+      writer_config.max_depth_m = options.camera.depth_control.max_depth_m;
+      writer_config.record_perception_data = false;
+      mcap_writers.push_back(std::make_unique<rgbd::McapWriter>(writer_config));
+    }
+    if (!options.perception_mcap_path.empty()) {
+      rgbd::McapImageWriterConfig writer_config;
+      writer_config.path = options.perception_mcap_path;
+      writer_config.record_sensor_data = false;
+      mcap_writers.push_back(std::make_unique<rgbd::McapWriter>(writer_config));
+    }
+#else
+    if (!options.mcap_path.empty() || !options.sensor_mcap_path.empty() ||
+        !options.perception_mcap_path.empty()) {
+      throw std::runtime_error(
+          "MCAP recording requires a build with RGBD_WITH_MCAP=ON and the MCAP submodule");
+    }
+#endif
 
     rgbd::LogInfo("rgbd_perception " + std::string(rgbd::kVersion));
     if (!options.model_path.empty()) {
@@ -232,6 +295,22 @@ int main(int argc, char** argv) {
       if (recorder != nullptr) {
         recorder->Write(frame);
       }
+#ifdef RGBD_WITH_MCAP
+      std::vector<rgbd::ObjectObservation> observations;
+      const bool record_perception = !options.mcap_path.empty() ||
+                                     !options.perception_mcap_path.empty();
+      if (record_perception || received % kReportEvery == 0) {
+        observations = pipeline.Process(frame);
+      }
+      for (const auto& mcap_writer : mcap_writers) {
+        mcap_writer->Write(frame, observations);
+      }
+#else
+      std::vector<rgbd::ObjectObservation> observations;
+      if (received % kReportEvery == 0) {
+        observations = pipeline.Process(frame);
+      }
+#endif
       if (received % kReportEvery != 0) {
         continue;
       }
@@ -241,7 +320,7 @@ int main(int argc, char** argv) {
                 << frame.sequence << " center_m " << frame.depth.values[center]
                 << " fx " << frame.color_intrinsics.fx << " fy "
                 << frame.color_intrinsics.fy << '\n';
-      for (const auto& observation : pipeline.Process(frame)) {
+      for (const auto& observation : observations) {
         PrintObservation(observation);
       }
     }
@@ -252,6 +331,13 @@ int main(int argc, char** argv) {
       rgbd::LogInfo("recorded " + recorder->Path() + " (" +
                     std::to_string(recorder->FrameCount()) + " frames)");
     }
+#ifdef RGBD_WITH_MCAP
+    for (const auto& mcap_writer : mcap_writers) {
+      mcap_writer->Close();
+      rgbd::LogInfo("recorded " + mcap_writer->Path() + " (" +
+                    std::to_string(mcap_writer->FrameCount()) + " frames)");
+    }
+#endif
     rgbd::LogInfo("received " + std::to_string(received) + " of " +
                   std::to_string(options.frames));
     rgbd::ShutdownLogging();
